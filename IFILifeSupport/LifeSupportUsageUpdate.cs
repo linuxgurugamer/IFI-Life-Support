@@ -13,7 +13,7 @@ using static IFILifeSupport.RegisterToolbar;
 namespace IFILifeSupport
 {
 
-    [KSPAddon(KSPAddon.Startup.FlightAndKSC, false)]
+    [KSPAddon(KSPAddon.Startup.AllGameScenes, false)]
     class LifeSupportUsageUpdate : MonoBehaviour
     {
         public static LifeSupportUsageUpdate Instance;
@@ -83,7 +83,8 @@ namespace IFILifeSupport
                 return;
 
             InitDisplayData();
-            IFI_LifeSupportTrackingDisplay.Instance.LS_Status_Hold_Count = 0;
+            if (IFI_LifeSupportTrackingDisplay.Instance != null)
+                IFI_LifeSupportTrackingDisplay.Instance.LS_Status_Hold_Count = 0;
 
             //
             // Loop through all vessels
@@ -95,6 +96,12 @@ namespace IFILifeSupport
                     Log.Info("Vessel # " + idx + ", type: " + vessel.vesselType);
                 if (vessel && (vessel.vesselType >= VesselType.Probe && vessel.vesselType <= VesselType.EVA))
                 {
+                    //
+                    // One bad vessel must not take the whole ticker down: an unhandled exception
+                    // terminates this coroutine for the rest of the session
+                    //
+                    try
+                    {
                     int IFI_Crew = 0;
                     double slurryRate = 0;
                     double sludgeRate = 0;
@@ -231,7 +238,11 @@ namespace IFILifeSupport
                     Log.Info("SECSPERDAY: " + IFI_LifeSupportTrackingDisplay.SECSPERDAY +
                         ", slurryRate: " + slurryRate + ", sludgeRate: " + sludgeRate);
                     DoDisplayCalcs(vessel, IFI_Crew, IFI_ALT, IFI_Location, Elapsed_Time, days_rem, LSAval, slurryRate, sludgeRate);
-
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error("Life_Support_Update: exception while processing vessel '" + vessel.name + "', skipping it: " + ex);
+                    }
                 }
             }
         }
@@ -271,6 +282,16 @@ namespace IFILifeSupport
 
         static bool ResourceConverterActive(ProtoPartSnapshot pps, int j, out bool uvLightsActivated)
         {
+            uvLightsActivated = false;
+            //
+            // j indexes the MODULE nodes of the current part config; the saved module list can be
+            // shorter if modules were added to the part after the vessel was last saved
+            //
+            if (j >= pps.modules.Count)
+            {
+                Log.Warning("ResourceConverterActive: module index " + j + " out of range for " + pps.partName + " (" + pps.modules.Count + " saved modules)");
+                return false;
+            }
             Log.Info("ResourceConverterActive: " + pps.modules[j].moduleValues);
             Boolean.TryParse(pps.modules[j].moduleValues.GetValue("isEnabled"), out bool active);
             Boolean.TryParse(pps.modules[j].moduleValues.GetValue("checkForOxygen"), out bool checkForOxygen);
@@ -310,6 +331,14 @@ namespace IFILifeSupport
                 LS_Use_Per_Minute *= usageAdjustment;
                 report.AppendLine("===IntakeAirAvailable, Atmospheric adjustment: " + usageAdjustment);
             }
+            //
+            // IF No EC use more LS resources.  Applied to the rate so that days_rem reflects the same consumption
+            //
+            if (IFIGetAllResources(Constants.ELECTRIC_CHARGE, vessel) < 0.1 && !CheatOptions.InfiniteElectricity)
+            {
+                LS_Use_Per_Minute *= HighLogic.CurrentGame.Parameters.CustomParams<IFILS2>().lowEcAdjustment;
+                report.AppendLine("===No EC available, low EC Adjustement: " + HighLogic.CurrentGame.Parameters.CustomParams<IFILS2>().lowEcAdjustment);
+            }
             //FlightGlobals.GetHomeBody().solarDayLength/60 
             if (IFI_Crew > 0)
                 days_rem = LSAval / IFI_Crew / (LS_Use_Per_Minute * IFI_LifeSupportTrackingDisplay.MINPERDAY);
@@ -324,14 +353,6 @@ namespace IFILifeSupport
             //
             var LS_Use = LS_Use_Per_Minute * Elapsed_Time / 60;
 
-            //
-            // IF No EC use more LS resources
-            //
-            if (IFIGetAllResources(Constants.ELECTRIC_CHARGE, vessel) < 0.1 && !CheatOptions.InfiniteElectricity)
-            {
-                LS_Use *= HighLogic.CurrentGame.Parameters.CustomParams<IFILS2>().lowEcAdjustment;
-                report.AppendLine("===No EC available, low EC Adjustement: " + HighLogic.CurrentGame.Parameters.CustomParams<IFILS2>().lowEcAdjustment);
-            }
             report.AppendLine("===Final LS_Use_Per_Second: " + LS_Use);
             report.AppendLine("===============================");
             if (HighLogic.CurrentGame.Parameters.CustomParams<IFILS2>().Debug)
@@ -639,6 +660,12 @@ namespace IFILifeSupport
                 ProtoPartSnapshot p = protoVessel.protoPartSnapshots[partIdx];
                 Part part = p.partPrefab;
 
+                //
+                // A part whose prefab no longer exists (mod removed) has nothing to contribute
+                //
+                if (part == null || part.partInfo == null)
+                    continue;
+
                 Log.Info("ProcessUnloadedVessel, Part: " + part.partInfo.title + ", partIdx: " + partIdx);
 
                 //
@@ -789,30 +816,38 @@ namespace IFILifeSupport
                         inputResourceSim[i] = inputResources[i].ratioPerSec * Elapsed_Time; // * IFI_LifeSupportTrackingDisplay.RATE_ADJ;
                         double obtained = 0f;
 
+                        //
+                        // Simulate against a copy of the amounts; the real deduction happens once, in the loop below
+                        //
+                        List<AvailPR> simList = availPartResource[inputResources[i].resName].pprsList;
+                        double[] simAvail = new double[simList.Count];
+                        for (int k = 0; k < simList.Count; k++)
+                            simAvail[k] = simList[k].pprs.amount;
+
                         int cnt = 1;
 
                         while (cnt > 0 && obtained < inputResourceSim[i])
                         {
                             cnt = 0;
-                            foreach (AvailPR x1 in availPartResource[inputResources[i].resName].pprsList)
-                                if (x1.pprs.amount > 0) cnt++;
+                            for (int k = 0; k < simList.Count; k++)
+                                if (simAvail[k] > 0) cnt++;
 
                             if (cnt > 0)
                             {
                                 double neededPerPart = inputResourceSim[i] / cnt;
-                                foreach (AvailPR l in availPartResource[inputResources[i].resName].pprsList)
+                                for (int k = 0; k < simList.Count; k++)
                                 {
-                                    if (l.pprs.amount > 0)
+                                    if (simAvail[k] > 0)
                                     {
-                                        if (l.pprs.amount >= neededPerPart)
+                                        if (simAvail[k] >= neededPerPart)
                                         {
                                             obtained += neededPerPart;
-                                            l.pprs.amount -= neededPerPart;
+                                            simAvail[k] -= neededPerPart;
                                         }
                                         else
                                         {
-                                            obtained += l.pprs.amount;
-                                            l.pprs.amount = 0;
+                                            obtained += simAvail[k];
+                                            simAvail[k] = 0;
                                         }
                                     }
                                 }
@@ -860,7 +895,6 @@ namespace IFILifeSupport
                         if (inputResources[i].resName != Constants.ELECTRIC_CHARGE || !CheatOptions.InfiniteElectricity)
                         {
                             usedInputResource[i] = obtained;
-                            inputResources = inputResourcesSim;
                             report.AppendLine("===Total: " + obtained);
                         }
                         else
@@ -871,23 +905,31 @@ namespace IFILifeSupport
 
 
                 //
-                // Loop through the output resources list, putting in what's available, 
-                // doing it evenly throughout the vessel
+                // Loop through the output resources list, distributing exactly one tick's output
+                // as evenly as the room allows; anything that doesn't fit is dumped
                 //
                 for (int i = 0; i < outputResources.Count; i++)
                 {
                     report.AppendLine("===Output: " + outputResources[i].resName);
                     outputResource[i] = outputResources[i].ratioPerSec * Elapsed_Time * percentResAvail; // * IFI_LifeSupportTrackingDisplay.RATE_ADJ;
-                    int cnt = 1;
-                    while (cnt > 0)
+                    if (!availPartResource.ContainsKey(outputResources[i].resName))
                     {
-                        cnt = 0;
+                        report.AppendLine("===No unlocked storage for " + outputResources[i].resName + ", dumping " + outputResource[i]);
+                        continue;
+                    }
+                    double remaining = outputResource[i];
+                    while (remaining > 1e-9)
+                    {
+                        int cnt = 0;
                         foreach (var l in availPartResource[outputResources[i].resName].pprsList)
                         {
                             if (l.pprs.amount < l.pprs.maxAmount)
                                 cnt++;
                         }
-                        double availPerPart = outputResource[i] / cnt;
+                        if (cnt == 0)
+                            break;
+
+                        double availPerPart = remaining / cnt;
                         double given = 0;
                         foreach (var l in availPartResource[outputResources[i].resName].pprsList)
                         {
@@ -899,9 +941,12 @@ namespace IFILifeSupport
                                 report.AppendLine(l.partName + ", " + l.pprs.resourceName + ": " + amt + ", amount: " + l.pprs.amount);
                             }
                         }
-                        if (given == availPerPart)
-                            cnt = 0;
+                        if (given <= 0)
+                            break;
+                        remaining -= given;
                     }
+                    if (remaining > 0)
+                        report.AppendLine("===Dumping excess " + outputResources[i].resName + ": " + remaining);
                 }
                 report.AppendLine();
             }
@@ -1010,6 +1055,8 @@ namespace IFILifeSupport
             Int16 RescueTest = -1;
             if (!v.loaded)
             {
+                if (v.protoVessel.protoPartSnapshots.Count == 0)
+                    return false;
                 ProtoPartSnapshot p = v.protoVessel.protoPartSnapshots[0];
                 ConfigNode RT = p.pVesselRef.discoveryInfo;
                 System.Int16.TryParse(RT.GetValue("state"), out RescueTest);
@@ -1089,6 +1136,8 @@ namespace IFILifeSupport
 
         void DoDisplayCalcs(Vessel vessel, int IFI_Crew, double IFI_ALT, string IFI_Location, double Elapsed_Time, double days_rem, double LSAval, double slurryRate, double sludgeRate)
         {
+            if (IFI_LifeSupportTrackingDisplay.Instance == null)
+                return;
             //Log.Info("Found Vessel: " + vessel.vesselName);//float distance = (float)Vector3d.Distance(vessel.GetWorldPos3D(), FlightGlobals.ActiveVessel.GetWorldPos3D());
 
             //IFI_Resources.UpdateDisplayValues(vessel);

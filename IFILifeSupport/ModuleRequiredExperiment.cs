@@ -365,6 +365,15 @@ namespace RequiredExperiments
             {
                 if (HighLogic.LoadedScene != GameScenes.EDITOR)
                 {
+                    //
+                    // vessel is null while the part is being torn down on a scene change; an exception here
+                    // would terminate this coroutine for good
+                    //
+                    if (vessel == null)
+                    {
+                        yield return Util.WaitForSecondsRealtimeLogged("ModuleRequiredExperiment.Refresh 3", 15f);
+                        continue;
+                    }
                     Log.Info("Refresh, availableAtTime: " + availableAtTime.ToString("n0") + ",   currentUT: " + Planetarium.GetUniversalTime().ToString("n0"));
                     CheckExperiments();
                     CheckExperimentCompletions();

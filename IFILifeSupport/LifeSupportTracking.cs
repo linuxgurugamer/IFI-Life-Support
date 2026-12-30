@@ -12,7 +12,7 @@ using static IFILifeSupport.RegisterToolbar;
 namespace IFILifeSupport
 {
 
-    [KSPAddon(KSPAddon.Startup.FlightEditorAndKSC, false)]
+    [KSPAddon(KSPAddon.Startup.AllGameScenes, false)]
     public class IFI_LifeSupportTrackingDisplay : MonoBehaviour
     {
         public static IFI_LifeSupportTrackingDisplay Instance;
@@ -129,6 +129,7 @@ namespace IFILifeSupport
                     Settings.Instance.SetActiveWin(Settings.ActiveWin.SpaceCenter);
                     break;
                 case GameScenes.FLIGHT:
+                case GameScenes.TRACKSTATION:
                     Settings.Instance.SetActiveWin(Settings.ActiveWin.FlightStatusWin);
                     break;
                 case GameScenes.EDITOR:
